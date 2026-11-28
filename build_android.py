@@ -2,10 +2,69 @@
 """Build project generator: run from repository root with Python 3."""
 from pathlib import Path
 import re
+import csv, io, json, math, os, urllib.request, unicodedata
+from pathlib import Path
+import re
+
+def enrich_ports(html,root):
+    # Fetch on build machine only, never at runtime. Offline build accepts local CSVs.
+    def get(filename,url):
+        p=root/filename
+        if p.exists(): return p.read_text(encoding='utf-8-sig')
+        if os.environ.get('HDZ_FETCH_PORTS')!='1': return None
+        try:
+            req=urllib.request.Request(url,headers={'User-Agent':'HDZ Route Converter build/0.9'})
+            with urllib.request.urlopen(req,timeout=25) as r: data=r.read(35_000_001)
+            if len(data)>35_000_000: raise ValueError('oversize dataset')
+            return data.decode('utf-8-sig')
+        except Exception as exc: print(f'WARNING: {filename}: {exc}'); return None
+    def csvrows(text):
+        if not text:return []
+        return [{re.sub('[^a-z0-9]','',k.lower()):v.strip() for k,v in row.items() if k and isinstance(v,str)} for row in csv.DictReader(io.StringIO(text))]
+    def coord(a,b):
+        try:
+            a,b=float(a),float(b)
+            return (round(a,6),round(b,6)) if math.isfinite(a) and math.isfinite(b) and abs(a)<=90 and abs(b)<=180 else None
+        except (ValueError,TypeError):return None
+    def code(s):
+        s=re.sub(r'\s+','',s).upper(); return s if re.fullmatch('[A-Z]{2}[A-Z0-9]{3}',s) else ''
+    def ddm(s):
+        m=re.fullmatch(r'(\d{2})(\d{2})([NS])\s+(\d{3})(\d{2})([EW])',s.upper())
+        if not m:return None
+        a,b,c,d,e,f=m.groups()
+        if int(b)>=60 or int(e)>=60:return None
+        return coord((int(a)+int(b)/60)*(-1 if c=='S' else 1),(int(d)+int(e)/60)*(-1 if f=='W' else 1))
+    wpi=get('UpdatedPub150.csv','https://msi.nga.mil/api/publications/download?type=view&key=16920959/SFH00000/UpdatedPub150.csv')
+    loc=get('code-list.csv','https://raw.githubusercontent.com/datasets/un-locode/main/data/code-list.csv')
+    result=[]; seen=set(); wcodes=set(); wcount=0; lcount=0
+    for r in csvrows(wpi):
+        n=r.get('mainportname') or r.get('mainport'); c=code(r.get('unlocode','')); xy=coord(r.get('latitude',r.get('lat')),r.get('longitude',r.get('lon')))
+        if not n or not xy:continue
+        key=(n,*xy)
+        if key in seen:continue
+        seen.add(key)
+        cc=c[:2] if c else r.get('countrycode',''); h=r.get('harborsize','').lower(); rank=3 if h in ('large','l') else 2 if h in ('medium','m') else 1
+        result.append([n,c,cc,*xy,rank,r.get('alternateportname',r.get('alternate','')),'NGA World Port Index']); wcount+=1
+        if c:wcodes.add(c)
+    for r in csvrows(loc):
+        if not r.get('function','').startswith('1') or r.get('change') in ('X','=') or r.get('status')=='XX':continue
+        c=code(r.get('country','')+r.get('location','')); n=r.get('name',''); xy=ddm(r.get('coordinates',''))
+        if not c or not n or not xy or c in wcodes:continue
+        result.append([n,c,c[:2],*xy,1,r.get('namewodiacritics',''),'UNECE UN/LOCODE via datasets/un-locode']); wcodes.add(c); lcount+=1
+    print(f'Port DB: NGA WPI {wcount}, additional UN/LOCODE {lcount}')
+    if not result:
+        if os.environ.get('HDZ_FETCH_PORTS')=='1':print('WARNING: no port data; APK will retain offline CSV import, not a full port DB.')
+        return html
+    label=f'NGA WPI: {wcount} · UN/LOCODE additional: {lcount} · reference only'
+    payload=json.dumps({'rows':result,'label':label},ensure_ascii=True,separators=(',',':')).replace('<','\\u003c')
+    return re.sub(r'const PORT_BUNDLE = [^\n]+; // HDZ_PORT_BUNDLE',lambda m:'const PORT_BUNDLE = '+payload+'; // HDZ_PORT_BUNDLE',html,count=1)
+
 root=Path(__file__).resolve().parent
 out=root/'android-build'
 source=root/'index.html'
-html=source.read_text(encoding='utf-8')
+html=enrich_ports(source.read_text(encoding='utf-8'),root)
+(root/'dist').mkdir(exist_ok=True)
+(root/'dist'/'index-full.html').write_text(html,encoding='utf-8')
 if 'Universal Route Converter' not in html or 'a.click();setTimeout(()=>URL.revokeObjectURL(url),3000)' not in html:
     raise SystemExit('Unsupported index.html export implementation. Update build_android.py before building.')
 assert html.count('a.click();setTimeout(()=>URL.revokeObjectURL(url),3000)') == 1
