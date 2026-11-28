@@ -25,6 +25,8 @@ jobs:
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0'
       - name: Generate Android project
+        env:
+          HDZ_FETCH_PORTS: "1"
         run: python3 build_android.py
       - name: Build APK
         run: gradle -p android-build :app:assembleDebug --no-daemon
@@ -37,3 +39,8 @@ jobs:
         with:
           name: HDZ-Route-Converter-APK
           path: dist/HDZ-Route-Converter.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HDZ-LAB09-Web
+          path: dist/index-full.html
